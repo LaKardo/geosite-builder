@@ -1,0 +1,82 @@
+---
+# Форк: сборка наборов правил sing-box (.srs) из geosite.db исходного репозитория.
+# Результат — ветка rule-set, по одному файлу geosite-<категория>.srs на категорию.
+name: Build SRS
+on:
+  schedule:
+    - cron: '30 3 * * *'   # исходная сборка geosite — в 02:00 UTC
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - scripts/build-srs.sh
+      - .github/workflows/build-srs.yml
+
+concurrency:
+  group: build-srs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      SING_BOX_VERSION: 1.14.6
+      GEOSITE_DB_URL: https://raw.githubusercontent.com/kirilllavrov/geosite-builder/release/geosite.db
+      BRANCH: rule-set
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install sing-box
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "SING_BOX=$RUNNER_TEMP/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" >> "$GITHUB_ENV"
+
+      - name: Download geosite.db
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/geosite.db" "$GEOSITE_DB_URL"
+          sha256sum "$RUNNER_TEMP/geosite.db"
+
+      - name: Build rule sets
+        run: |
+          set -euo pipefail
+          bash scripts/build-srs.sh "$RUNNER_TEMP/geosite.db" "$RUNNER_TEMP/out"
+          ( cd "$RUNNER_TEMP/out" && ls -1 *.srs > list.txt )
+
+      - name: Publish to rule-set branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          cd "$RUNNER_TEMP/out"
+          git init -q -b "$BRANCH"
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -q -m "build: update rule sets ($(date -u +%Y-%m-%d))"
+
+          old=""
+          if git fetch -q --depth 1 "$url" "$BRANCH" 2>/dev/null; then
+            old=$(git rev-parse 'FETCH_HEAD^{tree}')
+          fi
+          if [ "$old" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            echo "Наборы без изменений"
+            exit 0
+          fi
+          git push -q --force "$url" "HEAD:refs/heads/$BRANCH"
+          {
+            echo "### Наборы правил обновлены"
+            echo ""
+            echo "Файлов: $(wc -l < list.txt)"
+            echo ""
+            echo "\`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${BRANCH}/geosite-<категория>.srs\`"
+          } >> "$GITHUB_STEP_SUMMARY"
